@@ -10,6 +10,7 @@ import cn.guanmai.scanner.devices.HandHeld.HandHeldScannerManager;
 import cn.guanmai.scanner.devices.ct58.CT58ScannerManager;
 import cn.guanmai.scanner.devices.jb.HT380KScannerManager;
 import cn.guanmai.scanner.devices.kp18.KP18ScannerManager;
+import cn.guanmai.scanner.devices.mipha.MiphaScannerManager;
 import cn.guanmai.scanner.devices.newland.MT6210ScannerManager;
 import cn.guanmai.scanner.devices.pda.PDAScannerManager;
 import cn.guanmai.scanner.devices.seuic.AutoId3PScannerManager;
@@ -23,6 +24,9 @@ public class SupporterManager<T extends IScannerManager> {
     /**
      * SUNMI: 商米科技 L2 手持扫码设备
      * ALPS: 智联天地的扫码 PDA, 型号 N2S000
+     * MIPHA: mipha 扫码方案(kte 广播协议,同 KP18)。MTK 交钥匙方案的 PDA 厂牌标识多为 "alps"，
+     *        其中部分新机型(如 SmartPDA, Android 14)扫码服务实为 mipha、并无 zltd 服务，
+     *        仅凭厂牌会误匹配 alps 而闪退，因此命中 alps 时需探测 mipha 服务再分流
      * SEUIC: 东大集成
      * UBX: 优博讯
      * 型号SG6900: 深圳市思感科技有限公司
@@ -38,6 +42,7 @@ public class SupporterManager<T extends IScannerManager> {
         idata("idata"),
         KP18("KP18"),
         MT90("NLS-MT90"), MT66("NLS-MT66"), MT6210("NLS-MT6210"), MT9210("NLS-MT9210"),
+        MIPHA("mipha"),
         OTHER("OTHER"),
         PDA("PDA"), PDT90F("PDT-90F"), AUTOID3P("AUTOID 3P"),
         SG6900("SG6900"), SUNMI("SUNMI"), SEUIC("SEUIC"),
@@ -79,6 +84,12 @@ public class SupporterManager<T extends IScannerManager> {
 
     public SupporterManager(Context context, @NonNull IScanListener listener) {
         ScannerSupporter scannerSupporter = getSupporter();
+        if (scannerSupporter == ScannerSupporter.alps
+                && MiphaScannerManager.hasMiphaScannerService(context)) {
+            // "alps" 是 MTK 方案的默认厂牌标识，会撞名：探测到 mipha 扫码服务说明
+            // 该机并非智联天地机型，走 mipha 适配，避免 zltd 服务缺失导致闪退。
+            scannerSupporter = ScannerSupporter.MIPHA;
+        }
         Log.i("Scanner","[ScannerSupporter] ="+scannerSupporter);
         switch (scannerSupporter) {
             case SUNMI:
@@ -86,6 +97,9 @@ public class SupporterManager<T extends IScannerManager> {
                 break;
             case alps:
                 scannerManager = (T) AlpsScannerManager.getInstance(context);
+                break;
+            case MIPHA:
+                scannerManager = (T) MiphaScannerManager.getInstance(context);
                 break;
             case SEUIC:
                 scannerManager = (T) SEUICScannerManager.getInstance(context);

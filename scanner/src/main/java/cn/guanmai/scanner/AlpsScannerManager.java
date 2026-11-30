@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.support.annotation.NonNull;
+import android.util.Log;
 import android.view.KeyEvent;
 
 import com.zltd.industry.ScannerManager;
@@ -59,11 +60,21 @@ public class AlpsScannerManager implements IScannerManager {
 
     @Override
     public void init() {
-        mScannerManager = ScannerManager.getInstance();
-        mScannerManager.scannerEnable(true);
-        mScannerManager.setScanMode(ScannerManager.SCAN_SINGLE_MODE);
-        mScannerManager.setDataTransferType(ScannerManager.TRANSFER_BY_API);
-        mScannerManager.addScannerStatusListener(mIScannerStatusListener);
+        try {
+            mScannerManager = ScannerManager.getInstance();
+            mScannerManager.scannerEnable(true);
+            mScannerManager.setScanMode(ScannerManager.SCAN_SINGLE_MODE);
+            mScannerManager.setDataTransferType(ScannerManager.TRANSFER_BY_API);
+            mScannerManager.addScannerStatusListener(mIScannerStatusListener);
+        } catch (Exception e) {
+            // 机器上没有 zltd 扫码服务时（如 alps 撞名的 mipha 方案机），SDK 内服务为 null，
+            // 直接调用会 NPE 闪退。降级为初始化失败，交由上层处理，保证 app 能启动。
+            Log.e("AlpsScanner", "init failed, zltd scanner service unavailable", e);
+            mScannerManager = null;
+            if (listener != null) {
+                listener.onScannerInitFail();
+            }
+        }
     }
 
     @Override
@@ -90,11 +101,17 @@ public class AlpsScannerManager implements IScannerManager {
 
     @Override
     public void scannerEnable(boolean enable) {
+        if (mScannerManager == null) {
+            return;
+        }
         mScannerManager.scannerEnable(enable);
     }
 
     @Override
     public void setScanMode(String mode) {
+        if (mScannerManager == null) {
+            return;
+        }
         switch (mode) {
             case "single":
                 mScannerManager.setScanMode(ScannerManager.SCAN_SINGLE_MODE);
@@ -113,6 +130,9 @@ public class AlpsScannerManager implements IScannerManager {
 
     @Override
     public void setDataTransferType(String type) {
+        if (mScannerManager == null) {
+            return;
+        }
         switch (type) {
             case "api":
                 mScannerManager.setDataTransferType(ScannerManager.TRANSFER_BY_API);
@@ -131,6 +151,9 @@ public class AlpsScannerManager implements IScannerManager {
 
     @Override
     public void singleScan(boolean bool) {
+        if (mScannerManager == null) {
+            return;
+        }
         if (bool) {
             mScannerManager.startKeyHoldScan();
         } else {
@@ -140,6 +163,9 @@ public class AlpsScannerManager implements IScannerManager {
 
     @Override
     public void continuousScan(boolean bool) {
+        if (mScannerManager == null) {
+            return;
+        }
         if (bool) {
             mScannerManager.startContinuousScan();
         } else {
