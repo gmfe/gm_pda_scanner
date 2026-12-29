@@ -1,6 +1,8 @@
 package cn.guanmai.scanner.devices.mipha;
 
+import android.app.Activity;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -12,6 +14,7 @@ import android.text.TextUtils;
 import android.util.Log;
 import android.view.KeyEvent;
 
+import java.lang.ref.WeakReference;
 import java.util.List;
 
 import cn.guanmai.scanner.IScannerManager;
@@ -49,6 +52,22 @@ public class MiphaScannerManager implements IScannerManager {
     public static final String MIPHA_PACKAGE = "com.mipha.ScanDemo";
     /** mipha 扫码服务 action（用于服务存在性探测，与官方绑定 Intent 一致） */
     public static final String MIPHA_SERVICE_ACTION = "com.mipha.sdkservice.service.ScanService";
+    /** mipha 扫码服务组件类名（用于显式拉起常驻服务） */
+    private static final String MIPHA_SERVICE_CLASS = "com.mipha.sdkservice.service.ScanService";
+    /**
+     * 联发科 DuraSpeed (SuppressAction) 内置放行的 Service Action。
+     * 显式指定 ComponentName 时系统仅按组件名路由，但 ActiveServices.bringUpServiceLocked 会将 Action 透传给 DuraSpeed；
+     * 携带此 Action 既可直接静默放行拉起 ScanService（无需跳界面），又会触发 DuraSpeed 将 com.mipha.ScanDemo
+     * 移出 suppress list，避免其后续发出的 com.kte.scan.result 扫码广播被系统静默拦截。
+     */
+    private static final String DURASPEED_EXEMPT_SERVICE_ACTION = "android.view.InputMethod";
+    /** mipha 轻量导出页（用于极端情况下后台拉起仍抛 SecurityException 时的二级兜底唤醒） */
+    private static final String MIPHA_WAKE_ACTIVITY_CLASS = "com.mipha.ScanDemo.VersionInfoActivity";
+    /**
+     * ScanService 冷启动初始化 miphahal（约 2.6~3s）+ ScanHandler 内置 Thread.sleep(2000) 合计约 5s 后，
+     * 才会动态注册 com.android.scanner.service_settings 接收器；分段延迟补发以覆盖冷启动及高负载慢启动窗口。
+     */
+    private static final long[] INIT_SETTING_RETRY_DELAYS_MS = new long[]{3500L, 6500L, 9500L};
 
     /** 扫码结果广播 action（kte 协议默认值，与 KP18 相同） */
     private static final String ACTION_DATA_CODE_RECEIVED = "com.kte.scan.result";
@@ -63,6 +82,7 @@ public class MiphaScannerManager implements IScannerManager {
 
     private Handler handler = new Handler(Looper.getMainLooper());
     private Context mContext;
+    private WeakReference<Activity> mHostActivityRef;
     private static MiphaScannerManager instance;
     private SupporterManager.IScanListener listener;
 
@@ -104,7 +124,18 @@ public class MiphaScannerManager implements IScannerManager {
     };
 
     private MiphaScannerManager(Context activity) {
-        this.mContext = activity;
+        updateContext(activity);
+    }
+
+    private void updateContext(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context appContext = context.getApplicationContext();
+        this.mContext = appContext != null ? appContext : context;
+        if (context instanceof Activity) {
+            this.mHostActivityRef = new WeakReference<>((Activity) context);
+        }
     }
 
     public static MiphaScannerManager getInstance(Context activity) {
@@ -114,16 +145,111 @@ public class MiphaScannerManager implements IScannerManager {
                     instance = new MiphaScannerManager(activity);
                 }
             }
+        } else {
+            instance.updateContext(activity);
         }
         return instance;
     }
 
+    private final Runnable initSettingRetryRunnable = new Runnable() {
+        @Override
+        public void run() {
+            initSetting();
+        }
+    };
+
     @Override
     public void init() {
+        startScanToolService();
         initSetting();
+        scheduleInitSettingRetries();
         registerReceiver();
         if (listener != null) {
             listener.onScannerServiceConnected();
+        }
+    }
+
+    /**
+     * 显式拉起预装 com.mipha.ScanDemo 的 ScanService。
+     *
+     * <p>背景：该机型固件中 ScanDemo 的开机广播 Action 注册有误（android.kte.intent.action.BOOT_COMPLETED），
+     * 且新机恢复出厂或被强行停止后处于 stopped=true 状态，若未手动打开过 ScanDemo，后台 ScanService 不会运行，
+     * 导致激光头未上电（setPowerMode(1) 未执行）、按物理扫码键不亮灯。
+     * 优先直接 startForegroundService 静默拉起；若命中联发科 DuraSpeed 对 stopped 应用的后台启动拦截（SecurityException），
+     * 则自动回退为短暂唤起 ScanDemo 的导出 Activity 解除拦截并立即无动画切回当前界面。
+     */
+    private void startScanToolService() {
+        try {
+            startServiceDirect();
+        } catch (SecurityException se) {
+            Log.w(TAG, "后台直接拉起 mipha ScanService 被系统拦截，回退 Activity 唤醒", se);
+            wakeUpStoppedPackageViaActivity();
+        } catch (Exception e) {
+            Log.e(TAG, "拉起 mipha ScanService 失败", e);
+        }
+    }
+
+    private void startServiceDirect() {
+        Intent intent = new Intent(DURASPEED_EXEMPT_SERVICE_ACTION);
+        intent.setComponent(new ComponentName(MIPHA_PACKAGE, MIPHA_SERVICE_CLASS));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mContext.startForegroundService(intent);
+        } else {
+            mContext.startService(intent);
+        }
+    }
+
+    private void wakeUpStoppedPackageViaActivity() {
+        final Activity hostActivity = mHostActivityRef != null ? mHostActivityRef.get() : null;
+        if (hostActivity == null || hostActivity.isFinishing()) {
+            Log.w(TAG, "hostActivity 不可用，跳过 Activity 唤醒兜底");
+            return;
+        }
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (hostActivity.isFinishing()) {
+                    return;
+                }
+                try {
+                    Intent wakeIntent = new Intent();
+                    wakeIntent.setComponent(new ComponentName(MIPHA_PACKAGE, MIPHA_WAKE_ACTIVITY_CLASS));
+                    wakeIntent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                    hostActivity.startActivity(wakeIntent);
+                    Log.i(TAG, "已唤起 VersionInfoActivity 解除 mipha stopped 状态");
+
+                    handler.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                if (!hostActivity.isFinishing()) {
+                                    Intent returnIntent = new Intent(hostActivity, hostActivity.getClass());
+                                    returnIntent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                            | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                                            | Intent.FLAG_ACTIVITY_NO_ANIMATION);
+                                    hostActivity.startActivity(returnIntent);
+                                }
+                            } catch (Exception e) {
+                                Log.w(TAG, "切回宿主 Activity 失败", e);
+                            }
+                            try {
+                                startServiceDirect();
+                            } catch (Exception e) {
+                                Log.w(TAG, "唤醒后补拉 ScanService 失败", e);
+                            }
+                        }
+                    }, 600L);
+                } catch (Exception e) {
+                    Log.e(TAG, "通过 Activity 唤醒 mipha ScanService 失败", e);
+                }
+            }
+        });
+    }
+
+    private void scheduleInitSettingRetries() {
+        handler.removeCallbacks(initSettingRetryRunnable);
+        for (long delayMs : INIT_SETTING_RETRY_DELAYS_MS) {
+            handler.postDelayed(initSettingRetryRunnable, delayMs);
         }
     }
 
@@ -161,6 +287,7 @@ public class MiphaScannerManager implements IScannerManager {
 
     @Override
     public void recycle() {
+        handler.removeCallbacks(initSettingRetryRunnable);
         try {
             mContext.unregisterReceiver(receiver);
         } catch (Exception e) {
